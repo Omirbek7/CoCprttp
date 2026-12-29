@@ -50,15 +50,15 @@ enum GameConfig {
     }
     
     // MARK: - Снижение времени строительства от количества строителей (Дом строителя)
-    // 1–2: 0%, 3: 3%, 4: 6%, 5: 9%, 6: 12%, 7: 15%
+    // 1–2: 0%, 3: 3%, 4: 7.5%, 5: 13.5%, 6: 21%, 7+: 30%
     static func builderSpeedReduction(builderCount: Int) -> Double {
         switch builderCount {
         case ...2: return 0.00
         case 3:    return 0.03
-        case 4:    return 0.06
-        case 5:    return 0.09
-        case 6:    return 0.12
-        default:   return 0.15
+        case 4:    return 0.075
+        case 5:    return 0.135
+        case 6:    return 0.21
+        default:   return 0.30
         }
     }
     
@@ -70,6 +70,33 @@ enum GameConfig {
         case 3:    return 250
         case 4:    return 500
         default:   return 1000
+        }
+    }
+    
+    // MARK: - Доля ресурсов для кражи (% от максимального HP для не-добывающих зданий, столбец Q БД)
+    static func lootPercentOfHP(for type: BuildingType, level: Int) -> Double {
+        let lv = max(1, min(type.maxLevel, level))
+        switch type {
+        case .townHall:
+            return [0.05, 0.07, 0.10, 0.14, 0.19, 0.25][lv - 1]
+        case .wall:
+            return [0.0, 0.0, 0.0, 0.0, 0.02, 0.03][lv - 1]
+        case .builderHut:
+            return [0.007, 0.013, 0.02, 0.028, 0.037, 0.047][lv - 1]
+        case .cannon:
+            if lv <= 9 { return 0.0 }
+            if lv <= 19 { return 0.0045 }
+            return 0.0055
+        case .xBow:
+            return [0.0, 0.0015, 0.0023, 0.0032][lv - 1]
+        case .curser:
+            return 0.0005
+        case .barracks:
+            return [0.01, 0.02, 0.03, 0.05, 0.08, 0.13][lv - 1]
+        case .alchemy:
+            return [0.01, 0.03][lv - 1]
+        case .goldMine, .elixirCollector, .goldStorage, .elixirStorage:
+            return 0.0 // Используют фиксированные 6% от текущего наполнения (raidLootShare)
         }
     }
     
@@ -92,6 +119,85 @@ enum GameConfig {
     static func activeResourceBoostMultiplier(activeBoosts: [ActivePotionBoost], now: Date = Date()) -> Double {
         let isActive = activeBoosts.contains { $0.type == .resourcePotion && $0.expiresAt > now }
         return isActive ? 12.0 : 1.0
+    }
+    
+    // MARK: - Аренда зелий (строка «Аренда зелий» в БД, TH1–6)
+    static let meteorSplashRadiusTiles: Double = 3.0
+    
+    static func meteorDamage(forTownHall th: Int) -> Double {
+        let clampedTH = max(1, min(6, th))
+        return [1900, 2500, 4850, 11750, 24350, 99870][clampedTH - 1]
+    }
+    
+    static func rentalFreeIntervalRealSec(_ type: RentalPotionType) -> TimeInterval {
+        switch type {
+        case .meteor:  return tHour(0.75) // раз в 0.75 tHour
+        case .crystal: return tHour(1.35) // раз в 1.35 tHour
+        }
+    }
+    
+    static func rentalExpiryRealSec(_ type: RentalPotionType) -> TimeInterval {
+        switch type {
+        case .meteor:  return tMin(10.0) // истекает через 10 tMin
+        case .crystal: return tMin(3.0)  // истекает через 3 tMin
+        }
+    }
+    
+    static let crystalPotionRewardTable: [(crystals: Int, chance: Double)] = [
+        (3, 0.55),
+        (5, 0.27),
+        (9, 0.09),
+        (15, 0.05),
+        (25, 0.03),
+        (100, 0.01)
+    ]
+    
+    static func rollCrystalPotionReward() -> Int {
+        let r = Double.random(in: 0..<1)
+        var cumulative = 0.0
+        for entry in crystalPotionRewardTable {
+            cumulative += entry.chance
+            if r < cumulative { return entry.crystals }
+        }
+        return crystalPotionRewardTable.last?.crystals ?? 3
+    }
+    
+    // MARK: - Лутбокс / Сундук (строка «Лутбокс» в БД, цена: 175 Кристаллов)
+    static let lootboxCrystalCost: Int = 175
+    
+    static func rollLootbox() -> LootboxReward {
+        let tier = Double.random(in: 0..<1)
+        let sub = Double.random(in: 0..<1)
+        
+        if tier < 0.55 {
+            // 55% — ресурсы: 15000 золота (37.5%), 15000 эликсира (37.5%), 20 кристаллов (25%)
+            if sub < 0.375 { return .gold(15000) }
+            if sub < 0.750 { return .elixir(15000) }
+            return .crystals(20)
+        } else if tier < 0.82 {
+            // 27% — зелья по 1 шт (по 25% каждое)
+            if sub < 0.25 { return .rentalPotion(.meteor, count: 1) }
+            if sub < 0.50 { return .rentalPotion(.crystal, count: 1) }
+            if sub < 0.75 { return .potion(.builderPotion, count: 1) }
+            return .potion(.resourcePotion, count: 1)
+        } else if tier < 0.91 {
+            // 9% — ресурсы: 300000 золота (40%), 300000 эликсира (40%), 417 кристаллов (20%)
+            if sub < 0.40 { return .gold(300000) }
+            if sub < 0.80 { return .elixir(300000) }
+            return .crystals(417)
+        } else if tier < 0.96 {
+            // 5% — зелья: Метеоритное 3 шт, Кристальное 2 шт, Строителя 2 шт, Добычи 3 шт (по 25%)
+            if sub < 0.25 { return .rentalPotion(.meteor, count: 3) }
+            if sub < 0.50 { return .rentalPotion(.crystal, count: 2) }
+            if sub < 0.75 { return .potion(.builderPotion, count: 2) }
+            return .potion(.resourcePotion, count: 3)
+        } else if tier < 0.99 {
+            // 3% — ресурсы: 1150000 золота (50%), 1150000 эликсира (50%)
+            return sub < 0.50 ? .gold(1150000) : .elixir(1150000)
+        } else {
+            // 1% — 1533 кристаллов (15%), Кристальное зелье 5 шт (85%)
+            return sub < 0.15 ? .crystals(1533) : .rentalPotion(.crystal, count: 5)
+        }
     }
     
     // MARK: - Таланты Алхимии (TH5 Lv.1 и TH6 Lv.2)
@@ -174,7 +280,7 @@ enum GameConfig {
         .init(level: 6, requiredTH: 6, hp: 706, damage: 0, buildDurationRealSec: 0, cost: 1000, currency: .crystals, attackIntervalSec: nil, attackRangeTiles: nil, xBowFocusedIntervalSec: nil, xBowFocusDurationSec: nil, curserPercentPerTick: nil, collectorCapacity: nil, collectorRatePerTHour: nil, storageCapacity: nil, barracksTroopCapacity: nil)
     ]
     
-    // 4. Пушка (уровни 1–22, интервал 0.8 с, дальность 9 кл.)
+    // 4. Пушка (уровни 1–22, интервал 1.35 с -> 1.0395 с с ур.10 -> 0.800415 с с ур.20, дальность 9 кл.)
     static let cannonLevels: [BuildingLevelStats] = {
         let rows: [(lv: Int, th: Int, hp: Double, dmg: Double, time: TimeInterval, cost: Double)] = [
             (1,  1, 245,   54,   tMin(0.472),  1770),
@@ -201,10 +307,18 @@ enum GameConfig {
             (22, 6, 13566, 3052, tHour(14.16), 2419000)
         ]
         return rows.map {
-            BuildingLevelStats(
+            let interval: Double
+            if $0.lv <= 9 {
+                interval = 1.35
+            } else if $0.lv <= 19 {
+                interval = 1.0395
+            } else {
+                interval = 0.800415
+            }
+            return BuildingLevelStats(
                 level: $0.lv, requiredTH: $0.th, hp: $0.hp, damage: $0.dmg,
                 buildDurationRealSec: $0.time, cost: $0.cost, currency: .gold,
-                attackIntervalSec: 0.8, attackRangeTiles: 9.0,
+                attackIntervalSec: interval, attackRangeTiles: 9.0,
                 xBowFocusedIntervalSec: nil, xBowFocusDurationSec: nil, curserPercentPerTick: nil,
                 collectorCapacity: nil, collectorRatePerTHour: nil, storageCapacity: nil, barracksTroopCapacity: nil
             )
@@ -331,7 +445,7 @@ enum GameConfig {
     // Ускоренный-ударник (уровни 1–8; найм: 30 эликсира)
     static let speedStrikerLevels: [TroopLevelStats] = {
         let rows: [(lv: Int, th: Int, hp: Double, dmg: Double, dps: Double, time: TimeInterval, upgCost: Double, wallMax: Int?)] = [
-            (1, 3, 740,   78,  43,  tMin(1.95),  4225,    3),
+            (1, 3, 740,   78,  43,  tMin(1.95),  4225,    nil),
             (2, 3, 999,   90,  50,  tMin(1.95),  4225,    3),
             (3, 4, 1449,  108, 60,  tMin(6.50),  21125,   4),
             (4, 4, 2101,  130, 72,  tMin(6.50),  21125,   4),

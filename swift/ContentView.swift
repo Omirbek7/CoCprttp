@@ -18,6 +18,7 @@ final class GameController: ObservableObject, BaseSceneDelegate {
     
     // Боевой HUD
     @Published var selectedDeployTroop: TroopType = .infantry
+    @Published var isMeteorTargeting: Bool = false
     @Published var battleTimeRemaining: TimeInterval = 30
     @Published var battleDestruction: Int = 0
     @Published var battleStars: Int = 0
@@ -122,10 +123,14 @@ final class GameController: ObservableObject, BaseSceneDelegate {
         guard gameState == .villageIdle || gameState == .villageEdit else { return }
         var changed = false
         
-        // 1. Очистка истёкших зелий
+        // 1. Очистка истёкших зелий и арендованных зелий
         let beforeBoosts = saveData.activeBoosts.count
         saveData.activeBoosts.removeAll { $0.expiresAt <= now }
         if saveData.activeBoosts.count != beforeBoosts { changed = true }
+        
+        let beforeRented = saveData.rentedPotions.count
+        saveData.rentedPotions.removeAll { $0.expiresAt <= now }
+        if saveData.rentedPotions.count != beforeRented { changed = true }
         
         // 2. Ускорение активных строек от Зелья строителей (×3.5 за каждое)
         let builderBoost = GameConfig.activeBuilderBoostMultiplier(activeBoosts: saveData.activeBoosts, now: now)
@@ -145,7 +150,7 @@ final class GameController: ObservableObject, BaseSceneDelegate {
             }
         }
         
-        // 3. Добыча ресурсов в шахтах и сборщиках (tHour = 900 реальных секунд)
+        // 3. Добыча ресурсов в шахтах и сборщиках (1 tHour = 3774.8736 реальных секунд)
         let resourceBoost = GameConfig.activeResourceBoostMultiplier(activeBoosts: saveData.activeBoosts, now: now)
         let deltaTHour = (dt / GameConfig.secondsPerTHour) * resourceBoost
         
@@ -344,6 +349,110 @@ final class GameController: ObservableObject, BaseSceneDelegate {
         saveToDisk()
     }
     
+    // MARK: - Аренда зелий (Метеоритное и Кристальное) и Лутбокс (Сундук 175 💎)
+    func activeRentedCount(of type: RentalPotionType, now: Date = Date()) -> Int {
+        saveData.rentedPotions.filter { $0.type == type && $0.expiresAt > now }.count
+    }
+    
+    func rentalCooldownRemaining(of type: RentalPotionType, now: Date = Date()) -> TimeInterval {
+        guard let nextFree = saveData.rentalCooldowns[type] else { return 0 }
+        return max(0, nextFree.timeIntervalSince(now))
+    }
+    
+    func claimFreeRentalPotion(_ type: RentalPotionType) {
+        let now = Date()
+        guard rentalCooldownRemaining(of: type, now: now) <= 0 else {
+            showBanner("Бесплатная выдача ещё на таймере")
+            return
+        }
+        let expiry = now.addingTimeInterval(GameConfig.rentalExpiryRealSec(type))
+        saveData.rentedPotions.append(RentedPotion(type: type, expiresAt: expiry))
+        saveData.rentalCooldowns[type] = now.addingTimeInterval(GameConfig.rentalFreeIntervalRealSec(type))
+        showBanner("Получено: \(type.displayName)!")
+        saveToDisk()
+    }
+    
+    func rentPotion(_ type: RentalPotionType) {
+        switch type.rentCurrency {
+        case .crystals:
+            let gems = Int(type.rentCost)
+            guard saveData.wallet.crystals >= gems else {
+                showBanner("Недостаточно кристаллов (\(gems) 💎)")
+                return
+            }
+            saveData.wallet.crystals -= gems
+        case .gold:
+            guard saveData.wallet.gold >= type.rentCost else {
+                showBanner("Недостаточно золота (\(Int(type.rentCost)))")
+                return
+            }
+            saveData.wallet.gold -= type.rentCost
+        default:
+            return
+        }
+        let expiry = Date().addingTimeInterval(GameConfig.rentalExpiryRealSec(type))
+        saveData.rentedPotions.append(RentedPotion(type: type, expiresAt: expiry))
+        showBanner("Арендовано: \(type.displayName)")
+        saveToDisk()
+    }
+    
+    func useCrystalPotion() {
+        let now = Date()
+        guard let idx = saveData.rentedPotions.firstIndex(where: { $0.type == .crystal && $0.expiresAt > now }) else {
+            showBanner("Нет активного Кристального зелья")
+            return
+        }
+        saveData.rentedPotions.remove(at: idx)
+        let reward = GameConfig.rollCrystalPotionReward()
+        saveData.wallet.crystals += reward
+        showBanner("Кристальное зелье: +\(reward) 💎!")
+        saveToDisk()
+    }
+    
+    func openLootbox() {
+        guard saveData.wallet.crystals >= GameConfig.lootboxCrystalCost else {
+            showBanner("Недостаточно кристаллов (\(GameConfig.lootboxCrystalCost) 💎)")
+            return
+        }
+        saveData.wallet.crystals -= GameConfig.lootboxCrystalCost
+        let reward = GameConfig.rollLootbox()
+        let now = Date()
+        
+        switch reward {
+        case .gold(let amount):
+            saveData.wallet.gold = min(saveData.wallet.maxGold, saveData.wallet.gold + amount)
+        case .elixir(let amount):
+            saveData.wallet.elixir = min(saveData.wallet.maxElixir, saveData.wallet.elixir + amount)
+        case .crystals(let amount):
+            saveData.wallet.crystals += amount
+        case .potion(let type, let count):
+            let current = saveData.potionInventory[type] ?? 0
+            saveData.potionInventory[type] = min(type.maxInventoryLimit, current + count)
+        case .rentalPotion(let type, let count):
+            let expiry = now.addingTimeInterval(GameConfig.rentalExpiryRealSec(type))
+            for _ in 0..<count {
+                saveData.rentedPotions.append(RentedPotion(type: type, expiresAt: expiry))
+            }
+        }
+        
+        showBanner("Сундук: \(reward.description)!")
+        saveToDisk()
+    }
+    
+    func toggleMeteorTargeting() {
+        guard activeRentedCount(of: .meteor) > 0 else {
+            isMeteorTargeting = false
+            scene.setMeteorTargeting(false)
+            showBanner("Нет активного Метеоритного зелья")
+            return
+        }
+        isMeteorTargeting.toggle()
+        scene.setMeteorTargeting(isMeteorTargeting)
+        if isMeteorTargeting {
+            showBanner("Нажмите на базу врага для сброса Метеора")
+        }
+    }
+    
     // MARK: - Казарма: найм и апгрейд войск
     func trainTroop(_ type: TroopType) {
         guard barracksLevel >= type.requiredBarracksLevel else {
@@ -430,11 +539,13 @@ final class GameController: ObservableObject, BaseSceneDelegate {
         }
         
         gameState = .battlePrep
+        isMeteorTargeting = false
         lastBattleSummary = nil
-        scene.enterBattle(enemyLayout: enemyBase, playerAlchemyLevel: alchemyLv, defaultTroop: selectedDeployTroop)
+        scene.enterBattle(enemyLayout: enemyBase, playerAlchemyLevel: alchemyLv, playerTownHallLevel: townHallLevel, defaultTroop: selectedDeployTroop)
     }
     
     func returnToVillageFromBattle() {
+        isMeteorTargeting = false
         lastBattleSummary = nil
         gameState = .villageIdle
         syncScene()
@@ -482,6 +593,18 @@ final class GameController: ObservableObject, BaseSceneDelegate {
         return true
     }
     
+    func sceneDidConsumeMeteorPotion() -> Bool {
+        let now = Date()
+        guard let idx = saveData.rentedPotions.firstIndex(where: { $0.type == .meteor && $0.expiresAt > now }) else {
+            isMeteorTargeting = false
+            return false
+        }
+        saveData.rentedPotions.remove(at: idx)
+        isMeteorTargeting = false
+        saveToDisk()
+        return true
+    }
+    
     func sceneDidUpdateBattleHUD(timeRemaining: TimeInterval, destructionPercent: Int, stars: Int, goldLooted: Double, elixirLooted: Double) {
         battleTimeRemaining = timeRemaining
         battleDestruction = destructionPercent
@@ -491,6 +614,7 @@ final class GameController: ObservableObject, BaseSceneDelegate {
     }
     
     func sceneDidFinishBattle(summary: BattleSummary) {
+        isMeteorTargeting = false
         saveData.wallet.gold = min(saveData.wallet.maxGold, saveData.wallet.gold + summary.goldLooted)
         saveData.wallet.elixir = min(saveData.wallet.maxElixir, saveData.wallet.elixir + summary.elixirLooted)
         lastBattleSummary = summary
@@ -817,6 +941,14 @@ struct ContentView: View {
     }
     
     // MARK: - Нижняя панель действий
+    private func troopIconName(_ troop: TroopType) -> String {
+        switch troop {
+        case .infantry:     return "shield.fill"
+        case .speedStriker: return "flame.fill"
+        case .krampus:      return "sparkles"
+        }
+    }
+    
     @ViewBuilder
     private var bottomControls: some View {
         if game.gameState == .battlePrep || game.gameState == .battleActive {
@@ -824,23 +956,48 @@ struct ContentView: View {
                 ForEach(TroopType.allCases) { troop in
                     let count = game.saveData.armyRoster[troop] ?? 0
                     let lv = game.saveData.troopLevels[troop] ?? 1
+                    let isSelected = (!game.isMeteorTargeting && game.selectedDeployTroop == troop)
                     Button {
+                        game.isMeteorTargeting = false
                         game.selectedDeployTroop = troop
                         game.scene.setSelectedDeployTroop(troop)
                     } label: {
                         VStack(spacing: 4) {
+                            Image(systemName: troopIconName(troop))
+                                .font(.caption)
                             Text(troop.displayName).font(.caption.bold())
                             Text("Ур.\(lv) • ×\(count)").font(.caption2)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .background(
-                            game.selectedDeployTroop == troop ? Color.accentColor : Color.secondary.opacity(0.3),
+                            isSelected ? Color.accentColor : Color.secondary.opacity(0.3),
                             in: RoundedRectangle(cornerRadius: 12)
                         )
                         .foregroundStyle(.white)
                     }
                     .disabled(count == 0)
+                }
+                
+                let meteorCount = game.activeRentedCount(of: .meteor)
+                if meteorCount > 0 {
+                    Button {
+                        game.toggleMeteorTargeting()
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "sparkle.magnifyingglass")
+                                .font(.caption)
+                            Text("Метеор").font(.caption.bold())
+                            Text("×\(meteorCount)").font(.caption2)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(
+                            game.isMeteorTargeting ? Color.red : Color.orange.opacity(0.75),
+                            in: RoundedRectangle(cornerRadius: 12)
+                        )
+                        .foregroundStyle(.white)
+                    }
                 }
             }
             .padding(10)
@@ -1028,32 +1185,88 @@ struct ContentView: View {
     
     private var potionsSheet: some View {
         NavigationStack {
-            List(PotionType.allCases) { potion in
-                let owned = game.saveData.potionInventory[potion] ?? 0
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("\(potion.displayName) • В запасе: \(owned)/\(potion.maxInventoryLimit)")
-                        .font(.headline)
-                    Text(potion == .builderPotion
-                         ? "Ускоряет стройку в 3.5× на 1.2 tHour (стакается)"
-                         : "Ускоряет добычу в 4× и увеличивает тик в 3× (×12) на 0.8 tHour")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    HStack {
-                        Button("Купить (\(potion.crystalCost) 💎)") {
-                            game.buyPotion(potion)
+            List {
+                Section("Зелья (TH1–6)") {
+                    ForEach(PotionType.allCases) { potion in
+                        let owned = game.saveData.potionInventory[potion] ?? 0
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("\(potion.displayName) • В запасе: \(owned)/\(potion.maxInventoryLimit)")
+                                .font(.headline)
+                            Text(potion == .builderPotion
+                                 ? "Ускоряет стройку в 3.5× на 1.2 tHour (стакается)"
+                                 : "Ускоряет добычу в 4× и увеличивает тик в 3× (×12) на 0.8 tHour")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            HStack {
+                                Button("Купить (\(potion.crystalCost) 💎)") {
+                                    game.buyPotion(potion)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(owned >= potion.maxInventoryLimit)
+                                
+                                Button("Использовать") {
+                                    game.usePotion(potion)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(owned == 0)
+                            }
+                        }
+                    }
+                }
+                
+                Section("Аренда зелий") {
+                    ForEach(RentalPotionType.allCases) { rental in
+                        let owned = game.activeRentedCount(of: rental)
+                        let cd = game.rentalCooldownRemaining(of: rental)
+                        let costLabel = rental == .meteor ? "\(Int(rental.rentCost)) 💎" : "\(Int(rental.rentCost)) 🟡"
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("\(rental.displayName) • Активно: \(owned)")
+                                .font(.headline)
+                            Text(rental == .meteor
+                                 ? "Урон в бою: \(Int(GameConfig.meteorDamage(forTownHall: game.townHallLevel))) (TH\(game.townHallLevel)) • Истекает через 10 tMin"
+                                 : "Даёт 3/5/9/15/25/100 💎 (55/27/9/5/3/1%) • Истекает через 3 tMin")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            HStack {
+                                Button(cd <= 0 ? "Бесплатно" : String(format: "%.1f tMin", cd / GameConfig.secondsPerTMin)) {
+                                    game.claimFreeRentalPotion(rental)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(cd > 0)
+                                
+                                Button("Арендовать (\(costLabel))") {
+                                    game.rentPotion(rental)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                
+                                if rental == .crystal && owned > 0 {
+                                    Button("Открыть") {
+                                        game.useCrystalPotion()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.cyan)
+                                }
+                            }
+                        }
+                    }
+                }
+                
+                Section("Сундук (Лутбокс)") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Сундук удачи • \(GameConfig.lootboxCrystalCost) 💎")
+                            .font(.headline)
+                        Text("55% ресурсы (15k/20💎) • 27% зелья • 9% ресурсы (300k/417💎) • 5% наборы зелий • 3% 1.15M • 1% джекпот")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Открыть сундук (\(GameConfig.lootboxCrystalCost) 💎)") {
+                            game.openLootbox()
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(owned >= potion.maxInventoryLimit)
-                        
-                        Button("Использовать") {
-                            game.usePotion(potion)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(owned == 0)
+                        .tint(.purple)
                     }
                 }
             }
-            .navigationTitle("Зелья (TH1–6)")
+            .navigationTitle("Зелья и Сундуки")
             .toolbar { Button("Закрыть") { game.showPotionsSheet = false } }
         }
     }

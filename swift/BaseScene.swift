@@ -29,6 +29,8 @@ final class BattleBuildingEntity {
     var storedElixir: Double
     let initialGold: Double
     let initialElixir: Double
+    let directLootGold: Double
+    let directLootElixir: Double
     
     // Состояние атаки башен
     var attackCooldown: TimeInterval = 0
@@ -54,6 +56,8 @@ final class BattleBuildingEntity {
         stats: BuildingLevelStats,
         storedGold: Double,
         storedElixir: Double,
+        directLootGold: Double = 0,
+        directLootElixir: Double = 0,
         node: SKNode,
         hpFill: SKSpriteNode
     ) {
@@ -65,6 +69,8 @@ final class BattleBuildingEntity {
         self.storedElixir = storedElixir
         self.initialGold = storedGold
         self.initialElixir = storedElixir
+        self.directLootGold = directLootGold
+        self.directLootElixir = directLootElixir
         self.node = node
         self.hpFill = hpFill
     }
@@ -81,6 +87,7 @@ final class BattleTroopEntity: Identifiable {
     let maxHP: Double
     var attackCooldown: TimeInterval = 0
     var hasDashed: Bool = false
+    var dashTrailCooldown: TimeInterval = 0
     
     // Кэш маршрута A* по сетке 42x42
     var cachedPath: [GridPoint] = []
@@ -90,6 +97,7 @@ final class BattleTroopEntity: Identifiable {
     // Тики проклятия от CURSeR (время срабатывания, доля снятия от текущего HP)
     var curseTicks: [(triggerIn: TimeInterval, percent: Double)] = []
     
+    let rig: TroopVisualRig
     let node: SKNode
     let hpFill: SKSpriteNode
     
@@ -100,8 +108,7 @@ final class BattleTroopEntity: Identifiable {
         level: Int,
         stats: TroopLevelStats,
         positionGrid: CGPoint,
-        node: SKNode,
-        hpFill: SKSpriteNode
+        rig: TroopVisualRig
     ) {
         self.type = type
         self.level = level
@@ -109,8 +116,9 @@ final class BattleTroopEntity: Identifiable {
         self.positionGrid = positionGrid
         self.currentHP = stats.hp
         self.maxHP = stats.hp
-        self.node = node
-        self.hpFill = hpFill
+        self.rig = rig
+        self.node = rig.rootNode
+        self.hpFill = rig.hpFill
     }
 }
 
@@ -121,6 +129,7 @@ protocol BaseSceneDelegate: AnyObject {
     func sceneDidHarvestResource(buildingID: UUID, type: BuildingType, amount: Double)
     func sceneDidMoveBuilding(buildingID: UUID, newOrigin: GridPoint)
     func sceneDidDeployTroop(_ type: TroopType) -> Bool
+    func sceneDidConsumeMeteorPotion() -> Bool
     func sceneDidUpdateBattleHUD(timeRemaining: TimeInterval, destructionPercent: Int, stars: Int, goldLooted: Double, elixirLooted: Double)
     func sceneDidFinishBattle(summary: BattleSummary)
 }
@@ -159,6 +168,8 @@ final class BaseScene: SKScene {
     private var activeTroops: [BattleTroopEntity] = []
     private var selectedDeployTroop: TroopType = .infantry
     private var playerAlchemyLevel: Int = 0
+    private var playerTownHallLevel: Int = 1
+    private var isMeteorTargeting: Bool = false
     private var battleTimer: TimeInterval = 30.0
     private var battleGoldLooted: Double = 0
     private var battleElixirLooted: Double = 0
@@ -483,10 +494,12 @@ final class BaseScene: SKScene {
     }
     
     // MARK: - Запуск разведки и боя
-    func enterBattle(enemyLayout: [PlacedBuilding], playerAlchemyLevel: Int, defaultTroop: TroopType) {
+    func enterBattle(enemyLayout: [PlacedBuilding], playerAlchemyLevel: Int, playerTownHallLevel: Int = 1, defaultTroop: TroopType) {
         self.currentState = .battlePrep
         self.playerAlchemyLevel = playerAlchemyLevel
+        self.playerTownHallLevel = max(1, min(6, playerTownHallLevel))
         self.selectedDeployTroop = defaultTroop
+        self.isMeteorTargeting = false
         self.battleTimer = 30.0
         self.battleGoldLooted = 0
         self.battleElixirLooted = 0
@@ -502,13 +515,25 @@ final class BaseScene: SKScene {
             let stats = GameConfig.stats(for: b.type, level: b.level)
             var gold = 0.0
             var elixir = 0.0
-            if b.type == .goldMine { gold = b.storedResource }
-            if b.type == .elixirCollector { elixir = b.storedResource }
-            if b.type == .goldStorage { gold = b.storedResource }
-            if b.type == .elixirStorage { elixir = b.storedResource }
-            if b.type == .townHall {
-                gold = b.storedResource * 0.5
-                elixir = b.storedResource * 0.5
+            var directGold = 0.0
+            var directElixir = 0.0
+            
+            if b.type == .goldMine || b.type == .goldStorage {
+                gold = b.storedResource
+            } else if b.type == .elixirCollector || b.type == .elixirStorage {
+                elixir = b.storedResource
+            } else {
+                if b.type == .townHall {
+                    // Сохраняем признак наличия ресурса для приоритета КРАМПуСа
+                    gold = b.storedResource * 0.5
+                    elixir = b.storedResource * 0.5
+                }
+                let hpLootPct = GameConfig.lootPercentOfHP(for: b.type, level: b.level)
+                if hpLootPct > 0 {
+                    let totalHpLoot = stats.hp * hpLootPct
+                    directGold = totalHpLoot * 0.5
+                    directElixir = totalHpLoot * 0.5
+                }
             }
             
             let (node, hpFill) = makeBattleBuildingNode(for: b)
@@ -518,6 +543,8 @@ final class BaseScene: SKScene {
                 stats: stats,
                 storedGold: gold,
                 storedElixir: elixir,
+                directLootGold: directGold,
+                directLootElixir: directElixir,
                 node: node,
                 hpFill: hpFill
             )
@@ -530,10 +557,16 @@ final class BaseScene: SKScene {
     
     func setSelectedDeployTroop(_ troop: TroopType) {
         self.selectedDeployTroop = troop
+        self.isMeteorTargeting = false
+    }
+    
+    func setMeteorTargeting(_ active: Bool) {
+        self.isMeteorTargeting = active
     }
     
     func surrenderBattle() {
         guard currentState == .battlePrep || currentState == .battleActive else { return }
+        isMeteorTargeting = false
         finishBattleNow()
     }
     
@@ -626,10 +659,15 @@ final class BaseScene: SKScene {
         return nil
     }
     
-    // Высадка воина в буферной зоне или свободной клетке вокруг базы
+    // Высадка воина в буферной зоне или свободной клетке вокруг базы (либо сброс Метеоритного зелья)
     private func attemptDeployTroop(at grid: GridPoint) {
         let clampedX = max(0, min(Self.fullGridSize - 1, grid.x))
         let clampedY = max(0, min(Self.fullGridSize - 1, grid.y))
+        
+        if isMeteorTargeting {
+            castMeteor(at: GridPoint(x: clampedX, y: clampedY))
+            return
+        }
         
         let isBuffer = (clampedX == 0 || clampedX == Self.fullGridSize - 1 || clampedY == 0 || clampedY == Self.fullGridSize - 1)
         let occupied = enemyBuildings.contains { entity in
@@ -662,35 +700,58 @@ final class BaseScene: SKScene {
         spawnTroopEntity(type: selectedDeployTroop, at: spawnPoint)
     }
     
+    private func castMeteor(at grid: GridPoint) {
+        isMeteorTargeting = false
+        guard gameDelegate?.sceneDidConsumeMeteorPotion() == true else { return }
+        
+        if currentState == .battlePrep {
+            currentState = .battleActive
+            battleTimer = 180.0
+        }
+        
+        let centerGrid = CGPoint(x: Double(grid.x) + 0.5, y: Double(grid.y) + 0.5)
+        let centerPx = gridFloatToPoint(centerGrid)
+        let radiusTiles = GameConfig.meteorSplashRadiusTiles
+        let radiusPx = CGFloat(radiusTiles) * Self.tileSize
+        let dmg = GameConfig.meteorDamage(forTownHall: playerTownHallLevel)
+        
+        TroopVisualRig.spawnMeteorImpactEffect(at: centerPx, radiusPx: radiusPx, on: effectsLayer)
+        
+        let impactDelay = SKAction.sequence([
+            .wait(forDuration: 0.28),
+            .run { [weak self] in
+                guard let self else { return }
+                self.playMicroCameraShake(amplitude: 7.0, duration: 0.22)
+                for b in self.enemyBuildings where !b.isDestroyed {
+                    if self.distanceToBuildingEdge(from: centerGrid, building: b) <= radiusTiles {
+                        self.applyDamageToBuilding(b, damage: dmg, attacker: nil)
+                    }
+                }
+            }
+        ])
+        run(impactDelay)
+    }
+    
     private func spawnTroopEntity(type: TroopType, at grid: GridPoint) {
         let level = troopSpawnLevelProvider?(type) ?? 1
         let stats = GameConfig.troopStats(for: type, level: level)
         
-        let container = SKNode()
+        let rig = TroopVisualRig(type: type, level: level, alchemyLevel: playerAlchemyLevel)
         let posPx = CGPoint(x: (CGFloat(grid.x) + 0.5) * Self.tileSize, y: (CGFloat(grid.y) + 0.5) * Self.tileSize)
-        container.position = posPx
-        
-        let radius: CGFloat = type == .speedStriker ? 10 : (type == .krampus ? 8 : 7)
-        let circle = SKShapeNode(circleOfRadius: radius)
-        circle.fillColor = troopColor(for: type)
-        circle.strokeColor = .white
-        circle.lineWidth = 1.5
-        container.addChild(circle)
-        
-        let hpFill = SKSpriteNode(color: .systemCyan, size: CGSize(width: 18, height: 3))
-        hpFill.anchorPoint = CGPoint(x: 0, y: 0.5)
-        hpFill.position = CGPoint(x: -9, y: radius + 4)
-        container.addChild(hpFill)
-        
-        unitsLayer.addChild(container)
+        rig.rootNode.position = posPx
+        rig.rootNode.setScale(0.25)
+        rig.rootNode.run(.sequence([
+            .scale(to: 1.12, duration: 0.12),
+            .scale(to: 1.0, duration: 0.08)
+        ]))
+        unitsLayer.addChild(rig.rootNode)
         
         let entity = BattleTroopEntity(
             type: type,
             level: level,
             stats: stats,
             positionGrid: CGPoint(x: Double(grid.x) + 0.5, y: Double(grid.y) + 0.5),
-            node: container,
-            hpFill: hpFill
+            rig: rig
         )
         activeTroops.append(entity)
     }
@@ -763,11 +824,19 @@ final class BaseScene: SKScene {
                 if nextTime <= 0 {
                     let curseDmg = troop.currentHP * tick.percent
                     applyDamageToTroop(troop, damage: curseDmg)
+                    TroopVisualRig.spawnShockwave(
+                        at: gridFloatToPoint(troop.positionGrid),
+                        radius: 14,
+                        color: .systemPurple,
+                        lineWidth: 1.8,
+                        on: effectsLayer
+                    )
                 } else {
                     remainingTicks.append((triggerIn: nextTime, percent: tick.percent))
                 }
             }
             troop.curseTicks = remainingTicks
+            troop.rig.setCursed(!troop.curseTicks.isEmpty)
         }
         
         // 2. Действия войск (и героев при их добавлении)
@@ -775,7 +844,10 @@ final class BaseScene: SKScene {
             troop.attackCooldown = max(0, troop.attackCooldown - dt * atkSpeedMult)
             troop.pathRecalcCooldown = max(0, troop.pathRecalcCooldown - dt)
             
-            guard let primaryTarget = selectTarget(for: troop) else { continue }
+            guard let primaryTarget = selectTarget(for: troop) else {
+                troop.rig.setWalking(false, isDashing: false)
+                continue
+            }
             
             // Единый эффективный радиус ближнего контакта (0.85 перекрывает соседнюю и диагональную клетку)
             let effectiveRange = max(0.85, troop.stats.rangeTiles)
@@ -783,6 +855,8 @@ final class BaseScene: SKScene {
             // Если юнит уже в радиусе атаки своей основной цели (включая ближайшую стену для Ускоренного-ударника)
             let directDist = distanceToBuildingEdge(from: troop.positionGrid, building: primaryTarget)
             if directDist <= effectiveRange {
+                troop.rig.setWalking(false, isDashing: false)
+                troop.rig.face(towardX: CGFloat(primaryTarget.centerGrid.x - troop.positionGrid.x))
                 if troop.attackCooldown <= 0 {
                     performTroopAttack(troop: troop, target: primaryTarget)
                 }
@@ -806,7 +880,8 @@ final class BaseScene: SKScene {
                 troop.cachedPath.removeFirst()
             }
             
-            let baseSpeed = (!troop.hasDashed && troop.stats.dashSpeedTilesPerSec != nil)
+            let isDashing = (!troop.hasDashed && troop.stats.dashSpeedTilesPerSec != nil)
+            let baseSpeed = isDashing
             ? (troop.stats.dashSpeedTilesPerSec ?? troop.stats.moveSpeedTilesPerSec)
             : troop.stats.moveSpeedTilesPerSec
             let speed = baseSpeed * battleMoveSpeedMultiplier
@@ -816,18 +891,20 @@ final class BaseScene: SKScene {
                 if let blockingWall = aliveWall(at: nextCell) {
                     let wallDist = distanceToBuildingEdge(from: troop.positionGrid, building: blockingWall)
                     if wallDist <= effectiveRange {
+                        troop.rig.setWalking(false, isDashing: false)
+                        troop.rig.face(towardX: CGFloat(blockingWall.centerGrid.x - troop.positionGrid.x))
                         if troop.attackCooldown <= 0 {
                             performTroopAttack(troop: troop, target: blockingWall)
                         }
                     } else {
-                        moveTroop(troop, toward: blockingWall.centerGrid, speed: speed, dt: dt)
+                        moveTroop(troop, toward: blockingWall.centerGrid, speed: speed, dt: dt, isDashing: isDashing)
                     }
                 } else {
                     let waypoint = CGPoint(x: Double(nextCell.x) + 0.5, y: Double(nextCell.y) + 0.5)
-                    moveTroop(troop, toward: waypoint, speed: speed, dt: dt)
+                    moveTroop(troop, toward: waypoint, speed: speed, dt: dt, isDashing: isDashing)
                 }
             } else {
-                moveTroop(troop, toward: closestPointOnBuildingEdge(from: troop.positionGrid, building: primaryTarget), speed: speed, dt: dt)
+                moveTroop(troop, toward: closestPointOnBuildingEdge(from: troop.positionGrid, building: primaryTarget), speed: speed, dt: dt, isDashing: isDashing)
             }
         }
         
@@ -863,9 +940,9 @@ final class BaseScene: SKScene {
             }
         }
         
-        // 4. Удаляем погибших юнитов
+        // 4. Запускаем анимацию гибели для погибших юнитов и исключаем их из симуляции
         for dead in activeTroops where dead.isDead {
-            dead.node.removeFromParent()
+            dead.rig.playDeathAnimation(on: effectsLayer)
         }
         activeTroops.removeAll { $0.isDead }
     }
@@ -1037,11 +1114,25 @@ final class BaseScene: SKScene {
         return []
     }
     
-    private func moveTroop(_ troop: BattleTroopEntity, toward target: CGPoint, speed: Double, dt: TimeInterval) {
+    private func moveTroop(_ troop: BattleTroopEntity, toward target: CGPoint, speed: Double, dt: TimeInterval, isDashing: Bool = false) {
         let dx = target.x - troop.positionGrid.x
         let dy = target.y - troop.positionGrid.y
         let dist = hypot(dx, dy)
-        guard dist > 0.01 else { return }
+        guard dist > 0.01 else {
+            troop.rig.setWalking(false, isDashing: false)
+            return
+        }
+        
+        troop.rig.face(towardX: CGFloat(dx))
+        troop.rig.setWalking(true, isDashing: isDashing)
+        
+        if isDashing {
+            troop.dashTrailCooldown -= dt
+            if troop.dashTrailCooldown <= 0 {
+                troop.dashTrailCooldown = 0.06
+                troop.rig.spawnDashTrail(on: effectsLayer)
+            }
+        }
         
         let step = min(dist, speed * dt)
         troop.positionGrid.x += (dx / dist) * step
@@ -1052,6 +1143,7 @@ final class BaseScene: SKScene {
     private func performTroopAttack(troop: BattleTroopEntity, target: BattleBuildingEntity) {
         var interval = troop.stats.attackIntervalSec
         var dmg = troop.stats.damage
+        let isDashStrike = (troop.type == .speedStriker && !troop.hasDashed)
         
         switch troop.type {
         case .infantry:
@@ -1067,13 +1159,25 @@ final class BaseScene: SKScene {
                 ? (playerAlchemyLevel >= 2 ? 2.5 : 1.5)
                 : (playerAlchemyLevel >= 2 ? 2.5 : 0.6)
                 
-                let maxWall = troop.stats.wallBreakMaxWallLevel ?? 3
                 let center = target.centerGrid
+                let targetPx = gridFloatToPoint(center)
+                
+                troop.rig.playAttackAnimation(
+                    toward: targetPx,
+                    isDashStrike: isDashStrike,
+                    alchemyLevel: playerAlchemyLevel,
+                    effectsLayer: effectsLayer,
+                    attackInterval: interval / battleAttackSpeedMultiplier
+                )
+                
+                if isDashStrike {
+                    playMicroCameraShake(amplitude: 4.5, duration: 0.16)
+                }
                 
                 for wall in enemyBuildings where !wall.isDestroyed && wall.source.type == .wall {
                     if abs(wall.centerGrid.x - center.x) <= radiusTiles &&
                         abs(wall.centerGrid.y - center.y) <= radiusTiles {
-                        if wall.source.level <= maxWall {
+                        if let maxWall = troop.stats.wallBreakMaxWallLevel, wall.source.level <= maxWall {
                             applyDamageToBuilding(wall, damage: wall.currentHP, attacker: troop)
                         } else {
                             applyDamageToBuilding(wall, damage: troop.stats.damage * 2.5, attacker: troop)
@@ -1092,7 +1196,6 @@ final class BaseScene: SKScene {
                 
                 troop.hasDashed = true
                 troop.attackCooldown = interval
-                spawnHitEffect(at: gridFloatToPoint(center), color: .systemOrange)
                 return
             }
             
@@ -1104,32 +1207,55 @@ final class BaseScene: SKScene {
             }
         }
         
+        let targetPx = gridFloatToPoint(target.centerGrid)
+        troop.rig.playAttackAnimation(
+            toward: targetPx,
+            isDashStrike: isDashStrike,
+            alchemyLevel: playerAlchemyLevel,
+            effectsLayer: effectsLayer,
+            attackInterval: interval / battleAttackSpeedMultiplier
+        )
+        
+        if isDashStrike {
+            playMicroCameraShake(amplitude: 3.5, duration: 0.14)
+        }
+        if troop.type == .krampus && target.source.type.isLootable {
+            troop.rig.spawnLootStealSpark(at: targetPx, on: effectsLayer)
+        }
+        
         troop.hasDashed = true
         troop.attackCooldown = interval
         applyDamageToBuilding(target, damage: dmg, attacker: troop)
-        spawnHitEffect(at: gridFloatToPoint(target.centerGrid), color: troopColor(for: troop.type))
     }
     
-    private func applyDamageToBuilding(_ building: BattleBuildingEntity, damage: Double, attacker: BattleTroopEntity) {
+    private func applyDamageToBuilding(_ building: BattleBuildingEntity, damage: Double, attacker: BattleTroopEntity?) {
         guard !building.isDestroyed else { return }
         let actualDamage = min(building.currentHP, damage)
         building.currentHP -= actualDamage
         
-        // Кража ресурсов пропорционально нанесённому урону (6% от запаса + бонус КРАМПуСа 50% / 85%)
-        if building.source.type.isLootable && building.maxHP > 0 {
+        // Кража ресурсов пропорционально нанесённому урону:
+        // • шахты/сборщики/хранилища — 6% от текущего запаса (raidLootShare)
+        // • остальные здания (TH, стены, башни, казарма, алхимия, дом строителя) — % от maxHP (столбец Q БД)
+        // + бонус КРАМПуСа (50% базово / 85% с Алхимией Lv.2)
+        if building.maxHP > 0 {
             let hpRatio = actualDamage / building.maxHP
-            let lootMultiplier = attacker.type == .krampus
+            let lootMultiplier = attacker?.type == .krampus
             ? (1.0 + GameConfig.krampusLootBonus(alchemyLevel: playerAlchemyLevel))
             : 1.0
             
-            let goldShare = building.initialGold * GameConfig.raidLootShare * hpRatio
-            let elixirShare = building.initialElixir * GameConfig.raidLootShare * hpRatio
-            
-            building.storedGold = max(0, building.storedGold - goldShare)
-            building.storedElixir = max(0, building.storedElixir - elixirShare)
-            
-            battleGoldLooted += goldShare * lootMultiplier
-            battleElixirLooted += elixirShare * lootMultiplier
+            if building.source.type.isCollector || building.source.type.isStorage {
+                let goldShare = building.initialGold * GameConfig.raidLootShare * hpRatio
+                let elixirShare = building.initialElixir * GameConfig.raidLootShare * hpRatio
+                
+                building.storedGold = max(0, building.storedGold - goldShare)
+                building.storedElixir = max(0, building.storedElixir - elixirShare)
+                
+                battleGoldLooted += goldShare * lootMultiplier
+                battleElixirLooted += elixirShare * lootMultiplier
+            } else if building.directLootGold > 0 || building.directLootElixir > 0 {
+                battleGoldLooted += building.directLootGold * hpRatio * lootMultiplier
+                battleElixirLooted += building.directLootElixir * hpRatio * lootMultiplier
+            }
         }
         
         let ratio = max(0, building.currentHP / building.maxHP)
@@ -1139,7 +1265,19 @@ final class BaseScene: SKScene {
         building.hpFill.size.width = fullW * CGFloat(ratio)
         
         if building.isDestroyed {
-            building.node.alpha = 0.25
+            let tileW = CGFloat(building.source.type.gridSize.width) * Self.tileSize
+            TroopVisualRig.spawnBuildingDestructionEffect(
+                at: gridFloatToPoint(building.centerGrid),
+                color: color(for: building.source.type),
+                tileWidth: tileW,
+                on: effectsLayer
+            )
+            building.node.run(.sequence([
+                .moveBy(x: -3, y: 0, duration: 0.04),
+                .moveBy(x: 6, y: 0, duration: 0.04),
+                .moveBy(x: -3, y: 0, duration: 0.04),
+                .fadeAlpha(to: 0.25, duration: 0.18)
+            ]))
             building.hpFill.isHidden = true
             // Сбрасываем кэш путей у всех войск, чтобы они сразу перестроились в образовавшийся проход
             for t in activeTroops {
@@ -1165,6 +1303,7 @@ final class BaseScene: SKScene {
         if building.source.type == .curser, let cursePct = building.stats.curserPercentPerTick {
             target.curseTicks.append((triggerIn: 0.8, percent: cursePct))
             target.curseTicks.append((triggerIn: 1.6, percent: cursePct))
+            target.rig.setCursed(true)
         }
         
         spawnProjectile(
@@ -1178,7 +1317,19 @@ final class BaseScene: SKScene {
         guard !troop.isDead else { return }
         troop.currentHP = max(0, troop.currentHP - damage)
         let ratio = troop.currentHP / troop.maxHP
-        troop.hpFill.size.width = 18.0 * CGFloat(ratio)
+        troop.hpFill.size.width = troop.rig.hpBarWidth * CGFloat(ratio)
+        troop.rig.playHitFlash()
+    }
+    
+    private func playMicroCameraShake(amplitude: CGFloat, duration: TimeInterval) {
+        let step = duration / 4.0
+        let shake = SKAction.sequence([
+            .moveBy(x: amplitude, y: -amplitude * 0.5, duration: step),
+            .moveBy(x: -amplitude * 2.0, y: amplitude, duration: step),
+            .moveBy(x: amplitude * 1.5, y: -amplitude * 0.8, duration: step),
+            .moveBy(x: -amplitude * 0.5, y: amplitude * 0.3, duration: step)
+        ])
+        worldLayer.run(shake, withKey: "camera_micro_shake")
     }
     
     // MARK: - Визуальные эффекты выстрелов

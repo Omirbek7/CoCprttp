@@ -247,8 +247,8 @@ enum PotionType: String, Codable, CaseIterable, Identifiable {
     
     var maxInventoryLimit: Int {
         switch self {
-        case .builderPotion:  return 2
-        case .resourcePotion: return 1
+        case .builderPotion:  return 8
+        case .resourcePotion: return 5
         }
     }
     
@@ -264,6 +264,65 @@ struct ActivePotionBoost: Codable, Identifiable {
     var id: UUID = UUID()
     var type: PotionType
     var expiresAt: Date
+}
+
+// MARK: - Аренда зелий (строка «Аренда зелий» в БД, TH1–6)
+enum RentalPotionType: String, Codable, CaseIterable, Identifiable {
+    case meteor     // Метеоритное зелье
+    case crystal    // Кристальное зелье
+    
+    var id: String { rawValue }
+    
+    var displayName: String {
+        switch self {
+        case .meteor:  return "Метеоритное зелье"
+        case .crystal: return "Кристальное зелье"
+        }
+    }
+    
+    var rentCost: Double {
+        switch self {
+        case .meteor:  return 5     // 5 Кристаллов
+        case .crystal: return 9500  // 9500 Золота
+        }
+    }
+    
+    var rentCurrency: ResourceCurrency {
+        switch self {
+        case .meteor:  return .crystals
+        case .crystal: return .gold
+        }
+    }
+}
+
+struct RentedPotion: Codable, Identifiable {
+    var id: UUID = UUID()
+    var type: RentalPotionType
+    var expiresAt: Date
+}
+
+// MARK: - Награда из лутбокса (Сундук, 175 Кристаллов)
+enum LootboxReward: Equatable {
+    case gold(Double)
+    case elixir(Double)
+    case crystals(Int)
+    case potion(PotionType, count: Int)
+    case rentalPotion(RentalPotionType, count: Int)
+    
+    var description: String {
+        switch self {
+        case .gold(let amount):
+            return "+\(Int(amount)) золота"
+        case .elixir(let amount):
+            return "+\(Int(amount)) эликсира"
+        case .crystals(let amount):
+            return "+\(amount) 💎"
+        case .potion(let type, let count):
+            return "\(type.displayName) ×\(count)"
+        case .rentalPotion(let type, let count):
+            return "\(type.displayName) ×\(count)"
+        }
+    }
 }
 
 // MARK: - Кошелёк игрока
@@ -284,6 +343,8 @@ struct VillageSaveData: Codable {
     // Новые поля БД (декодируются безопасно, если отсутствуют в старом сейве)
     var potionInventory: [PotionType: Int]
     var activeBoosts: [ActivePotionBoost]
+    var rentedPotions: [RentedPotion]
+    var rentalCooldowns: [RentalPotionType: Date]
     var troopLevels: [TroopType: Int]
     var armyRoster: [TroopType: Int]
     
@@ -293,6 +354,8 @@ struct VillageSaveData: Codable {
         lastSavedAt: Date = Date(),
         potionInventory: [PotionType: Int] = [:],
         activeBoosts: [ActivePotionBoost] = [],
+        rentedPotions: [RentedPotion] = [],
+        rentalCooldowns: [RentalPotionType: Date] = [:],
         troopLevels: [TroopType: Int] = [.infantry: 1, .speedStriker: 1, .krampus: 1],
         armyRoster: [TroopType: Int] = [:]
     ) {
@@ -301,13 +364,15 @@ struct VillageSaveData: Codable {
         self.lastSavedAt = lastSavedAt
         self.potionInventory = potionInventory
         self.activeBoosts = activeBoosts
+        self.rentedPotions = rentedPotions
+        self.rentalCooldowns = rentalCooldowns
         self.troopLevels = troopLevels
         self.armyRoster = armyRoster
     }
     
     enum CodingKeys: String, CodingKey {
         case buildings, wallet, lastSavedAt
-        case potionInventory, activeBoosts, troopLevels, armyRoster
+        case potionInventory, activeBoosts, rentedPotions, rentalCooldowns, troopLevels, armyRoster
     }
     
     init(from decoder: Decoder) throws {
@@ -317,6 +382,8 @@ struct VillageSaveData: Codable {
         lastSavedAt = try c.decodeIfPresent(Date.self, forKey: .lastSavedAt) ?? Date()
         potionInventory = try c.decodeIfPresent([PotionType: Int].self, forKey: .potionInventory) ?? [:]
         activeBoosts = try c.decodeIfPresent([ActivePotionBoost].self, forKey: .activeBoosts) ?? []
+        rentedPotions = try c.decodeIfPresent([RentedPotion].self, forKey: .rentedPotions) ?? []
+        rentalCooldowns = try c.decodeIfPresent([RentalPotionType: Date].self, forKey: .rentalCooldowns) ?? [:]
         troopLevels = try c.decodeIfPresent([TroopType: Int].self, forKey: .troopLevels)
         ?? [.infantry: 1, .speedStriker: 1, .krampus: 1]
         armyRoster = try c.decodeIfPresent([TroopType: Int].self, forKey: .armyRoster) ?? [:]
