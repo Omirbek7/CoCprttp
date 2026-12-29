@@ -134,17 +134,8 @@ final class TroopVisualRig {
         self.rightFoot = rf
         bodyNode.addChild(rf)
         
-        // 6. Построение уникальной модели
-        switch type {
-        case .infantry:
-            buildInfantryModel(level: level, alchemyLevel: alchemyLevel, body: bodyNode, weaponPivot: weaponPivot, secondaryPivot: secondaryPivot)
-        case .speedStriker:
-            buildSpeedStrikerModel(level: level, alchemyLevel: alchemyLevel, body: bodyNode, weaponPivot: weaponPivot, secondaryPivot: secondaryPivot)
-        case .krampus:
-            buildKrampusModel(level: level, alchemyLevel: alchemyLevel, body: bodyNode, weaponPivot: weaponPivot, secondaryPivot: secondaryPivot)
-        }
-        
-        // 7. Полоска здоровья (прямо в rootNode — никогда не зеркалится)
+        // 6. Полоска здоровья (прямо в rootNode — никогда не зеркалится)
+        // Инициализируем все stored properties до вызова методов построения модели на self
         let bg = SKSpriteNode(color: UIColor.black.withAlphaComponent(0.72), size: CGSize(width: hpBarWidth + 2, height: 4.5))
         bg.anchorPoint = CGPoint(x: 0, y: 0.5)
         bg.position = CGPoint(x: -(hpBarWidth + 2) * 0.5, y: hpY)
@@ -158,6 +149,16 @@ final class TroopVisualRig {
         fill.zPosition = 21
         self.hpFill = fill
         rootNode.addChild(fill)
+        
+        // 7. Построение уникальной модели
+        switch type {
+        case .infantry:
+            buildInfantryModel(level: level, alchemyLevel: alchemyLevel, body: bodyNode, weaponPivot: weaponPivot, secondaryPivot: secondaryPivot)
+        case .speedStriker:
+            buildSpeedStrikerModel(level: level, alchemyLevel: alchemyLevel, body: bodyNode, weaponPivot: weaponPivot, secondaryPivot: secondaryPivot)
+        case .krampus:
+            buildKrampusModel(level: level, alchemyLevel: alchemyLevel, body: bodyNode, weaponPivot: weaponPivot, secondaryPivot: secondaryPivot)
+        }
         
         startIdleAnimation()
         if hasTalent {
